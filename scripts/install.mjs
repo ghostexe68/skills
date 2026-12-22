@@ -116,27 +116,74 @@ function plan(home, codex) {
   if (raw !== text) changes.push({ path: db, old: raw, text });
   return { changes, target, skills, state, path };
 }
+// Node.js #61950: recursive cpSync can fail with EIO on Windows when a
+// profile name includes non-ASCII characters. Keep paths in the normal
+// Node file APIs, including during cleanup. Never dereference links here.
+function copyTree(from, to) {
+  if (!expect(from, true)) fail('Не найден источник: ' + from);
+  fs.mkdirSync(to);
+  for (const entry of fs.readdirSync(from)) {
+    const source = join(from, entry), target = join(to, entry);
+    const s = fs.lstatSync(source);
+    if (s.isDirectory()) copyTree(source, target);
+    else if (s.isFile()) fs.copyFileSync(source, target, fs.constants.COPYFILE_EXCL);
+    else fail('Ссылка или специальный файл в папке навыка: ' + source);
+  }
+}
+function removeTemp(path) {
+  const s = stat(path);
+  if (!s) return;
+  if (!s.isDirectory()) return fs.unlinkSync(path);
+  for (const entry of fs.readdirSync(path)) removeTemp(join(path, entry));
+  fs.rmdirSync(path);
+}
+// Prefer a single atomic rename. Some Windows programs hold handles on
+// directories. When only the directory move is denied, journal each step.
+function move(source, target, undo) {
+  if (stat(target)) fail('Путь уже занят: ' + target);
+  try {
+    fs.renameSync(source, target);
+    undo.push(() => {
+      if (stat(source)) fail('Путь занят при откате: ' + source);
+      fs.renameSync(target, source);
+    });
+    return;
+  } catch (error) {
+    if (!['EPERM', 'EACCES', 'EBUSY', 'EIO'].includes(error.code) ||
+        !stat(source)?.isDirectory() || stat(target)) throw error;
+  }
+  fs.mkdirSync(target);
+  undo.push(() => fs.rmdirSync(target));
+  // Make SKILL.md visible only when the other files have arrived.
+  const items = fs.readdirSync(source).sort((a, b) => Number(a === 'SKILL.md') - Number(b === 'SKILL.md'));
+  for (const item of items) move(join(source, item), join(target, item), undo);
+  fs.rmdirSync(source);
+  undo.push(() => fs.mkdirSync(source));
+}
 function apply({ changes, state }) {
   fs.mkdirSync(state, { recursive: true, mode: 0o700 });
   const lock = join(state, 'install.lock');
   if (stat(lock)) fail('Установка уже идёт или осталась блокировка: ' + lock);
   fs.mkdirSync(lock);
   const undo = [], temps = [];
-  let backups;
+  let backups, action;
   try {
     for (const change of changes) {
       const { path, from, old, hash, text } = change;
+      action = 'подготовка ' + path;
       fs.mkdirSync(dirname(path), { recursive: true });
       // Place staging and backups outside the skill discovery directory.
       const tmp = fs.mkdtempSync(join(from ? state : dirname(path), '.install-skills-'));
       temps.push(tmp);
-      const staged = join(tmp, 'new');
+      const staged = join(tmp, 'incoming');
       if (from) {
-        fs.cpSync(from, staged, { recursive: true, force: false, errorOnExist: true });
+        action = 'копирование навыка из ' + from + ' в ' + staged;
+        copyTree(from, staged);
         if (treeHash(staged) !== hash) fail('Изменился источник: ' + from);
       } else {
         fs.writeFileSync(staged, text, { flag: 'wx', mode: 0o600 });
       }
+      action = 'установка ' + path;
       if ((from ? treeHash(path) : read(path)) !== old) fail('Файл изменился во время установки: ' + path);
       const previous = join(tmp, 'old');
       if (old !== null) {
@@ -144,29 +191,30 @@ function apply({ changes, state }) {
           backups ??= fs.mkdtempSync(join(state, 'backup-'));
           fs.writeFileSync(join(backups, 'instructions.md'), old, { mode: 0o600, flag: 'wx' });
         }
-        fs.renameSync(path, previous);
+        move(path, previous, undo);
       }
-      const record = { path, previous, replaced: false, existed: old !== null, staged };
-      undo.push(record);
-      fs.renameSync(staged, path);
-      record.replaced = true;
+      move(staged, path, undo);
       if (from ? treeHash(path) !== hash : read(path) !== text) fail('Ошибка сверки: ' + path);
     }
     if (backups) console.log('Копия прежних правил: ' + backups);
   } catch (error) {
-    for (const r of undo.reverse()) {
-      try {
-        if (r.replaced) fs.renameSync(r.path, r.staged);
-        if (r.existed) fs.renameSync(r.previous, r.path);
-      } catch {
-        temps.splice(temps.indexOf(dirname(r.previous)), 1);
-        console.error('Не удалось завершить откат. Данные сохранены в ' + dirname(r.previous));
+    let incomplete = false;
+    for (const revert of undo.reverse()) {
+      try { revert(); }
+      catch (rollbackError) {
+        incomplete = true;
+        console.error('Ошибка отката: ' + rollbackError.message);
       }
     }
+    if (incomplete) {
+      console.error('Сохранены папки для восстановления:\n' + temps.join('\n'));
+      temps.length = 0;
+    }
+    console.error('Сбой на этапе «' + action + '» (Node.js ' + process.version + ', ' + process.platform + ').');
     throw error;
   } finally {
     for (const path of temps) {
-      try { fs.rmSync(path, { recursive: true, force: true, maxRetries: 3 }); }
+      try { removeTemp(path); }
       catch { console.warn('Осталась временная папка: ' + path); }
     }
     fs.rmdirSync(lock);

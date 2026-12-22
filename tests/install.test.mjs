@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import {
-  cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync,
-} from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -23,22 +22,63 @@ function snapshot(dir) {
   });
 }
 
+// This function runs only in a disposable child process via --require.
+function simulateWindows(require, fault) {
+  const fs = require('node:fs');
+  const { basename, dirname, join } = require('node:path');
+  for (const method of ['cpSync', 'mkdirSync', 'renameSync', 'writeFileSync', 'copyFileSync']) {
+    const original = fs[method];
+    fs[method] = function (...args) {
+      const dest = ['mkdirSync', 'writeFileSync'].includes(method) ? args[0] : args[1];
+      if (typeof dest !== 'string') return original(...args);
+      const parent = dirname(dest);
+      const deny = code => {
+        throw Object.assign(new Error(code + ", Access is denied. '" + dest + "'"),
+          { code, path: dest, syscall: method });
+      };
+      if (fault === 'copy' && method === 'cpSync' && fs.statSync(args[0]).isDirectory()) deny('EIO');
+      if ((fault === 'rename' || fault === 'locked-target') && method === 'renameSync' &&
+          fs.statSync(args[0]).isDirectory()) {
+        deny(basename(dirname(args[0])) === 'skills' ? 'EPERM' : 'EACCES');
+      }
+      if (fault === 'staging' && basename(dest) === 'new' &&
+          basename(parent).startsWith('.install-skills-') &&
+          basename(dirname(parent)) === 'ghostexe68-state') deny('EIO');
+      if (basename(dest) === 'zz-locked.md' && (fault === 'locked-file' ||
+          (fault === 'locked-target' && dest.includes(join('.agents', 'skills'))))) deny('EACCES');
+      return original(...args);
+    };
+  }
+  require('node:module').syncBuiltinESMExports();
+}
+
 function fixture(t) {
   const temp = mkdtempSync(join(tmpdir(), 'codex-install-'));
-  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  t.after(() => rm(temp, { recursive: true, force: true, maxRetries: 3 }));
   const project = join(temp, 'Копия проекта');
   const home = join(temp, 'Дом пользователя');
   const fallback = join(temp, 'Дом по умолчанию');
   for (const dir of [project, home, fallback]) mkdirSync(dir);
-  for (const entry of ['scripts', 'skills', 'codex-global.md']) {
-    cpSync(join(root, entry), join(project, entry), { recursive: true });
+  for (const dir of ['scripts', 'skills']) {
+    for (const [path, content] of snapshot(join(root, dir))) {
+      const dest = join(project, dir, path);
+      if (content === null) mkdirSync(dest, { recursive: true });
+      else write(dest, content);
+    }
   }
+  write(join(project, 'codex-global.md'), readFileSync(join(root, 'codex-global.md')));
 
   const env = { ...process.env, HOME: fallback, USERPROFILE: fallback };
   delete env.CODEX_HOME;
 
-  function run(args = [], success = true) {
-    const result = spawnSync(process.execPath, ['scripts/install.mjs', ...args], {
+  function run(args = [], success = true, fault) {
+    const nodeArgs = [];
+    if (fault) {
+      const preload = join(temp, 'win-fault.cjs');
+      write(preload, `(${simulateWindows})(require, ${JSON.stringify(fault)})`);
+      nodeArgs.push('--require', preload);
+    }
+    const result = spawnSync(process.execPath, [...nodeArgs, 'scripts/install.mjs', ...args], {
       cwd: project, env, encoding: 'utf8', timeout: 15_000,
     });
     if (result.error) throw result.error;
@@ -46,11 +86,13 @@ function fixture(t) {
     assert.equal(result.signal, null, output);
     if (success) assert.equal(result.status, 0, output);
     else assert.notEqual(result.status, 0, output);
+    return output;
   }
 
-  function install(args = [], success = true) {
-    run([...args, '--home', home], success);
+  function install(args = [], success = true, fault) {
+    const output = run([...args, '--home', home], success, fault);
     assert.deepEqual(readdirSync(fallback), [], 'Параметр --home должен иметь приоритет');
+    return output;
   }
 
   return {
@@ -231,3 +273,50 @@ test('повреждённые метки сохраняют исходные и
   install([], false);
   assert.deepEqual(snapshot(home), before);
 });
+
+for (const [fault, description] of [
+  ['copy', 'EIO при рекурсивном копировании папки'],
+  ['rename', 'EACCES или EPERM при переименовании папки'],
+  ['staging', 'EIO при создании .install-skills-*/new в каталоге состояния'],
+]) {
+  test('Windows, установка и обновление с имитацией ' + description, t => {
+    const { install, home, agents, project, skills } = fixture(t);
+    const source = join(project, 'skills', name);
+    const other = join(skills, 'other', 'notes.txt');
+    const obsolete = join(source, 'legacy', 'obsolete.md');
+    write(obsolete, 'Старый документ');
+    write(other, 'Сохранить локальные данные');
+    write(agents, '# Правила пользователя\n');
+    install([], true, fault);
+    assert.deepEqual(snapshot(join(skills, name)), snapshot(source));
+    unlinkSync(obsolete);
+    write(join(source, 'references', 'new.md'), 'Ещё один документ');
+    install([], true, fault);
+    assert.deepEqual(snapshot(join(skills, name)), snapshot(source));
+    assert.equal(readFileSync(other, 'utf8'), 'Сохранить локальные данные');
+    assert.ok(readFileSync(agents, 'utf8').startsWith('# Правила пользователя\n'));
+    const before = snapshot(home);
+    install([], true, fault);
+    install(['--check']);
+    assert.deepEqual(snapshot(home), before);
+  });
+}
+
+for (const [fault, description] of [
+  ['locked-file', 'отказ при записи нового файла'],
+  ['locked-target', 'отказ при переносе файла после частичного обновления'],
+]) {
+  test(description + ' сохраняет прежнюю версию и допускает повтор', t => {
+    const { install, home, project } = fixture(t);
+    install();
+    const before = snapshot(home);
+    const refs = join(project, 'skills', name, 'references');
+    write(join(refs, 'beyond.md'), 'Изменённый документ');
+    write(join(refs, 'extra.md'), 'Добавленный документ');
+    write(join(refs, 'zz-locked.md'), 'Заблокированный документ');
+    assert.match(install([], false, fault), /zz-locked\.md/);
+    assert.deepEqual(snapshot(home), before);
+    install();
+    install(['--check']);
+  });
+}
