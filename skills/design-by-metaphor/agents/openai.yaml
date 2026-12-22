@@ -1,0 +1,14 @@
+interface:
+  display_name: AI-конструкторское бюро
+  short_description: От метафоры до изобретения, прототипа и независимой проверки
+  default_prompt: Давай придумаем продукт с $design-by-metaphor. Собери независимые
+    команды и найди, что можно сделать даже лучше идеального решения.
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true
